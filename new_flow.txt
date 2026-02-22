@@ -1,0 +1,91 @@
+RCF CAMERA SYSTEM – END-TO-END ASCII FLOW
+=========================================
+
+Legend: ---> data/control forward | <--- return/response | [thr] thread
+
+High-Level Data Path
+--------------------
+  Browser
+    |
+    |  HTTP GET /       HTTP GET /stream (MJPEG)       HTTP GET /api/status
+    v
+  HttpServer (rcf-network-server) [accept thr + per-client thr]
+    |
+    | routes
+    |--> /: serve embedded HTML UI
+    |--> /api/status: JSON status (width/height/fps/frames/camera/streaming)
+    '--> /stream: opens MJPEG stream
+             |
+             | reads latest JPEG frames
+             v
+  MJPEGStreamer (rcf-network-server)
+    |
+    | pushFrame(YUYV) from capture thread
+    | convert YUYV -> RGB24 -> JPEG (libjpeg), stores latest under mutex
+    '--> streamToClient(): multipart/x-mixed-replace boundary=mjpeg_frame_boundary
+             |
+             v
+  V4L2Capture (rcf-camera-lib) [capture loop thr]
+    |
+    | getFrame(): select() -> VIDIOC_DQBUF -> mmap buffer
+    | releaseFrame(): VIDIOC_QBUF (return buffer)
+    v
+  /dev/videoX driver & hardware
+
+Startup Sequence
+----------------
+1) main.cpp
+   - install SIGINT/SIGTERM handler (sets g_running=false)
+   - ConfigManager loads camera_config.json (auto-creates default if missing)
+   - reads device/width/height/fps/port
+2) V4L2Capture::init(device,w,h,fps,format=YUYV)
+   - open() device (O_RDWR|O_NONBLOCK)
+   - VIDIOC_QUERYCAP (caps must include VIDEO_CAPTURE | STREAMING)
+   - VIDIOC_S_FMT (negotiate format)
+   - VIDIOC_S_PARM (fps hint)
+   - VIDIOC_REQBUFS (4 MMAP buffers) + VIDIOC_QUERYBUF + mmap()
+3) HttpServer::start(port)
+   - socket/bind/listen, spawn acceptLoop thread
+4) V4L2Capture::startCapture()
+   - VIDIOC_QBUF all buffers, VIDIOC_STREAMON
+
+Capture & Stream Loop
+---------------------
+main thread while g_running:
+  - camera.getFrame(frame, timeout)
+  - streamer.pushFrame(frame.data, frame.w, frame.h)
+      * YUYV -> RGB24 -> JPEG, store latest, increment frame_count
+  - camera.releaseFrame(frame)
+  - every 100 frames print FPS
+
+HTTP Streaming Behavior
+-----------------------
+/stream handler (per-client thread):
+  send headers: HTTP/1.1 200, Content-Type: multipart/x-mixed-replace; boundary=mjpeg_frame_boundary
+  loop while client connected:
+    wait for frame_count to advance
+    fetch latest JPEG (mutex copy)
+    send boundary + headers + JPEG + CRLF
+    sleep (~1/fps) to pace
+
+Status Endpoint
+---------------
+/api/status handler:
+  builds JSON from captured format + MJPEGStreamer frame_count + camera card name + streaming flag
+
+Shutdown
+--------
+- SIGINT/SIGTERM -> g_running=false
+- stop capture: VIDIOC_STREAMOFF, munmap buffers, close fd
+- stop HTTP: shutdown/listen socket, join accept thread
+- print total frames
+
+File/Module Cross-Refs
+----------------------
+- src/main.cpp: orchestrates config, camera, HTTP routes, main loop
+- rcf-camera-lib/src/v4l2_capture.cpp: all V4L2 I/O + mmap buffers
+- rcf-network-server/src/http_server.cpp: minimal HTTP server
+- rcf-network-server/src/mjpeg_streamer.cpp: YUYV->JPEG + MJPEG push
+- rcf-libconfig-lib/libconfig/src/config_manager.cpp: config load/save/defaults
+- rcf-media-server/src/h264_encoder.cpp (not used in current flow): YUYV->H264 path
+

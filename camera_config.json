@@ -1,0 +1,39 @@
+{
+    "camera": {
+        "auto_exposure": true,
+        "auto_white_balance": true,
+        "device": "/dev/video0",
+        "format": "YUYV",
+        "fps": 30,
+        "height": 1080,
+        "width": 1920
+    },
+    "encoder": {
+        "bitrate_kbps": 2500,
+        "codec": "h264_v4l2m2m",
+        "gop_size": 60,
+        "preset": "ultrafast",
+        "profile": "baseline"
+    },
+    "network": {
+        "dns_primary": "8.8.8.8",
+        "dns_secondary": "8.8.4.4",
+        "gateway": "192.168.1.1",
+        "ipv4_address": "192.168.1.100",
+        "subnet_mask": "255.255.255.0"
+    },
+    "rtsp": {
+        "enable_multicast": false,
+        "multicast_address": "224.1.1.1",
+        "multicast_port": 5000,
+        "port": 8554,
+        "stream_name": "camera"
+    },
+    "system": {
+        "enable_motion_detection": false,
+        "enable_processing": true,
+        "log_level": "INFO",
+        "max_recording_size_mb": 1024,
+        "storage_path": "/var/camera/recordings"
+    }
+}

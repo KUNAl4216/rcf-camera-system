@@ -1,0 +1,23 @@
+# ── Build outputs ─────────────────────────────────────────────
+build/
+*.o
+*.a
+*.so
+
+# ── Compiled executables ──────────────────────────────────────
+test_camera
+test_config
+test_encoder
+mediaserver.app
+
+# ── Test artifacts (large binary files) ───────────────────────
+frame_*.raw
+output.h264
+
+# ── Temp / editor files ───────────────────────────────────────
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+.DS_Store

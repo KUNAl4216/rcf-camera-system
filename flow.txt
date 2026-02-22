@@ -1,0 +1,804 @@
+╔═══════════════════════════════════════════════════════════════════════════════╗
+║                        RCF CAMERA SYSTEM ARCHITECTURE                          ║
+╚═══════════════════════════════════════════════════════════════════════════════╝
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                          1. PROJECT STRUCTURE                                │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+/camera_project/
+├── CMakeLists.txt (Root - coordinates all modules)
+├── external/
+│   └── nlohmann/json.hpp ────────► 3rd party JSON library (header-only)
+│
+├── rcf-libconfig-lib/ ──────────► Configuration Management Module
+│   ├── CMakeLists.txt
+│   └── libconfig/
+│       ├── inc/
+│       │   ├── config_common.h
+│       │   └── config_manager.h
+│       └── src/
+│           └── config_manager.cpp
+│
+├── rcf-camera-lib/ ─────────────► Camera Capture Module (V4L2)
+│   ├── CMakeLists.txt
+│   ├── inc/
+│   │   ├── camera_types.h ──────► Data structures (Frame, VideoFormat, etc.)
+│   │   └── v4l2_capture.h ──────► V4L2 interface class
+│   └── src/
+│       └── v4l2_capture.cpp ────► V4L2 implementation
+│
+├── rcf-media-server/ ───────────► H.264 Encoding Module (Phase 2)
+│   ├── CMakeLists.txt
+│   ├── inc/
+│   │   ├── media_types.h ───────► EncoderConfig, EncodedFrame, NALUnitType
+│   │   ├── h264_encoder.h ──────► H264Encoder class (dual backend)
+│   │   ├── nal_parser.h ────────► NAL unit parser (Annex B)
+│   │   └── ring_buffer.h ───────► Thread-safe ring buffer (template)
+│   └── src/
+│       ├── h264_encoder.cpp ────► V4L2 M2M + x264 encoder (~694 lines)
+│       └── nal_parser.cpp ──────► SPS/PPS/IDR/P-frame detection
+│
+├── rcf-network-server/ ─────────► HTTP + MJPEG Streaming Module (Phase 3)
+│   ├── CMakeLists.txt
+│   ├── inc/
+│   │   ├── http_server.h ───────► POSIX socket HTTP server
+│   │   └── mjpeg_streamer.h ────► YUYV→JPEG + MJPEG push/pull
+│   └── src/
+│       ├── http_server.cpp ─────► Route-based HTTP server
+│       └── mjpeg_streamer.cpp ──► libjpeg compression + multipart stream
+│
+├── rcf-system-server/ ──────────► [Future: System management]
+│
+├── src/
+│   └── main.cpp ────────────────► mediaserver.app entry point + embedded UI
+│
+└── tests/ ──────────────────────► Test Programs
+    ├── CMakeLists.txt
+    ├── test_camera.cpp ─────────► Camera functionality test
+    ├── test_config.cpp ─────────► Config functionality test
+    └── test_encoder.cpp ────────► H.264 encoder test (100 frames → output.h264)
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                     2. BUILD SYSTEM FLOW (CMAKE)                             │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+Build system: GNU Make (Makefile) — direct g++ compilation (CMake optional)
+
+                        ┌──────────────────┐
+                        │    Makefile      │
+                        │  (project root)  │
+                        └────────┬─────────┘
+                                 │
+          ┌──────────────────────┼────────────────────────┐
+          │                      │                        │
+          ▼                      ▼                        ▼
+  ┌──────────────┐       ┌──────────────┐        ┌──────────────┐
+  │rcf-libconfig │       │ rcf-camera   │        │  rcf-media   │
+  │  (Static .a) │       │  (Static .a) │        │  (Static .a) │
+  └──────┬───────┘       └──────┬───────┘        └──────┬───────┘
+         │                      │                        │
+         │                      │                ┌──────────────┐
+         │                      │                │ rcf-network  │
+         │                      │                │  (Static .a) │
+         │                      │                └──────┬───────┘
+         │                      │                        │
+         └──────────────────────┴────────────────────────┘
+                                │
+                  ┌─────────────┴──────────────┐
+                  ▼                             ▼
+       ┌─────────────────────┐     ┌─────────────────────┐
+       │   Test Executables  │     │   mediaserver.app   │
+       │  • test_config      │     │  (main application) │
+       │  • test_camera      │     │  Links all 4 libs   │
+       │  • test_encoder     │     │  + libjpeg + x264   │
+       └─────────────────────┘     └─────────────────────┘
+
+Compiler Settings:
+• C++17 Standard (-std=c++17)
+• Flags: -Wall -Wextra -Wpedantic
+• Debug:   make all BUILD=debug   → -g -O0 -DDEBUG
+• Release: make all BUILD=release → -O3 -DNDEBUG
+• x264:    Auto-detected via pkg-config (HAS_X264 defined if found)
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                  3. RUNTIME EXECUTION FLOW (test_camera)                     │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+START main()
+   │
+   ├──► Setup Signal Handler (SIGINT for Ctrl+C)
+   │
+   ├──► ┌────────────────────────────────────────┐
+   │    │   ConfigManager config("camera_config.json")│
+   │    └────────────┬───────────────────────────┘
+   │                 │
+   │                 ├─► Check if file exists
+   │                 │
+   │                 ├─ NO ──► Create default config JSON
+   │                 │          {
+   │                 │            camera: {device, width, height, fps...}
+   │                 │            encoder: {codec, bitrate...}
+   │                 │            rtsp: {port, stream_name...}
+   │                 │            network: {ip, gateway...}
+   │                 │            system: {log_level...}
+   │                 │          }
+   │                 │          Save to file
+   │                 │
+   │                 └─ YES ──► Parse JSON file
+   │                            Store in memory
+   │
+   ├──► Read Config Parameters:
+   │    • device = "/dev/video0"
+   │    • width = 640
+   │    • height = 480
+   │    • fps = 30
+   │
+   ├──► ┌──────────────────────────────────┐
+   │    │  V4L2Capture camera;             │
+   │    │  camera.init(device, w, h, fps)  │
+   │    └────────────┬─────────────────────┘
+   │                 │
+   │                 ▼
+   │         [See V4L2 FLOW below]
+   │
+   ├──► Print Camera Info:
+   │    • Driver name
+   │    • Card/Device name
+   │    • Bus info
+   │    • Version
+   │
+   ├──► camera.startCapture()
+   │         │
+   │         └──► Queue all buffers to kernel
+   │              Start V4L2 streaming (VIDIOC_STREAMON)
+   │
+   ├──► ┌──────────────────────────────┐
+   │    │  MAIN CAPTURE LOOP           │
+   │    │  while(g_running)            │
+   │    └────┬─────────────────────────┘
+   │         │
+   │         ├──► camera.getFrame(frame, 1000ms timeout)
+   │         │         │
+   │         │         ├──► Wait for frame (select() syscall)
+   │         │         ├──► Dequeue buffer (VIDIOC_DQBUF)
+   │         │         └──► Fill Frame structure with data
+   │         │
+   │         ├──► Process frame:
+   │         │    • Print stats (every 30 frames)
+   │         │    • Calculate actual FPS
+   │         │    • Save first 10 frames to disk (.raw files)
+   │         │
+   │         ├──► camera.releaseFrame(frame)
+   │         │         │
+   │         │         └──► Requeue buffer (VIDIOC_QBUF)
+   │         │
+   │         └──► Loop until Ctrl+C (SIGINT)
+   │
+   ├──► camera.stopCapture()
+   │         │
+   │         └──► Stop streaming (VIDIOC_STREAMOFF)
+   │
+   ├──► Print Statistics:
+   │    • Total frames captured
+   │    • Total time
+   │    • Average FPS
+   │
+   └──► END
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                   4. V4L2 CAMERA INITIALIZATION FLOW                         │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+V4L2Capture::init(device, width, height, fps, format)
+   │
+   ├──► openDevice(device)
+   │      │
+   │      ├──► open("/dev/video0", O_RDWR | O_NONBLOCK)
+   │      │     Returns file descriptor (m_fd)
+   │      │
+   │      ├──► ioctl(VIDIOC_QUERYCAP) ────► Query device capabilities
+   │      │     Checks:
+   │      │     • V4L2_CAP_VIDEO_CAPTURE (can capture video?)
+   │      │     • V4L2_CAP_STREAMING (supports streaming I/O?)
+   │      │
+   │      └──► Store capability info (driver, card, bus_info)
+   │
+   ├──► Set Video Format
+   │      │
+   │      ├──► Prepare v4l2_format structure:
+   │      │    • type = V4L2_BUF_TYPE_VIDEO_CAPTURE
+   │      │    • pix.width = 640
+   │      │    • pix.height = 480
+   │      │    • pix.pixelformat = V4L2_PIX_FMT_YUYV
+   │      │    • field = V4L2_FIELD_NONE
+   │      │
+   │      ├──► ioctl(VIDIOC_S_FMT) ────► Set format on device
+   │      │     (Driver may adjust to supported values)
+   │      │
+   │      └──► Verify actual format set
+   │           Store in m_current_format
+   │
+   ├──► Set Frame Rate
+   │      │
+   │      ├──► Prepare v4l2_streamparm structure:
+   │      │    • timeperframe.numerator = 1
+   │      │    • timeperframe.denominator = 30
+   │      │    • (means 30 fps = 30 frames per second)
+   │      │
+   │      └──► ioctl(VIDIOC_S_PARM) ────► Set parameters
+   │
+   └──► initMmap() ────────────────────► Initialize memory-mapped buffers
+          │
+          ├──► Request Buffers:
+          │    • ioctl(VIDIOC_REQBUFS)
+          │    • Request 4 buffers
+          │    • type = V4L2_MEMORY_MMAP
+          │    • (Kernel allocates buffer memory)
+          │
+          ├──► For each buffer (0 to 3):
+          │    │
+          │    ├──► ioctl(VIDIOC_QUERYBUF) ────► Query buffer info
+          │    │    Get buffer size and offset
+          │    │
+          │    ├──► mmap() ────────────────────► Map buffer to user space
+          │    │    • Maps kernel buffer memory to process address space
+          │    │    • PROT_READ | PROT_WRITE
+          │    │    • MAP_SHARED
+          │    │
+          │    └──► Store buffer pointer in m_buffers vector
+          │
+          └──► All buffers ready for use
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                      5. FRAME CAPTURE CYCLE (V4L2)                           │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+   KERNEL SPACE                     USER SPACE
+   ════════════                     ══════════
+   
+   ┌───────────┐
+   │  Camera   │
+   │  Hardware │
+   └─────┬─────┘
+         │ Frame data
+         ▼
+   ┌─────────────┐
+   │ V4L2 Driver │
+   │   Buffers   │
+   │ [0][1][2][3]│
+   └──────┬──────┘
+          │
+          │ mmap()                    
+          │ (shared memory)
+          │
+          ├─────────────────────────────────┐
+          │                                 │
+          ▼                                 ▼
+   Application starts:              ┌────────────────┐
+                                    │  V4L2Capture   │
+   1. startCapture()                │    Object      │
+      │                             └────────────────┘
+      ├──► Queue all buffers              │
+      │    (VIDIOC_QBUF × 4)              │
+      │                                   │
+      └──► Start streaming                │
+           (VIDIOC_STREAMON)              │
+                                          │
+   2. Capture Loop:                       │
+      │                                   │
+      ├──► getFrame()                     │
+      │    │                              │
+      │    ├──► select(fd) ──────────────►│ Wait for frame ready
+      │    │    (blocks until data)       │
+      │    │                              │
+      │    ├──► VIDIOC_DQBUF ────────────►│ Dequeue filled buffer
+      │    │    Returns buffer index      │
+      │    │    (e.g., buffer 2)          │
+      │    │                              │
+      │    └──► Return Frame struct       │
+      │         {                         │
+      │           data: ptr to buffer[2]  │
+      │           size: bytes used        │
+      │           timestamp: capture time │
+      │           sequence: frame number  │
+      │           width, height, format   │
+      │         }                         │
+      │                                   │
+      ├──► Process frame ────────────────►│ Application processes
+      │    (save, encode, stream)         │ the frame data
+      │                                   │
+      ├──► releaseFrame() ───────────────►│ Return buffer to driver
+      │    │                              │
+      │    └──► VIDIOC_QBUF ─────────────►│ Queue buffer again
+      │         (buffer available for     │
+      │          next capture)            │
+      │                                   │
+      └──► Loop continues                 │
+                                          │
+   3. stopCapture()                       │
+      │                                   │
+      └──► VIDIOC_STREAMOFF ─────────────►│ Stop streaming
+                                          │
+   4. Cleanup:                            │
+      │                                   │
+      ├──► munmap() ────────────────────►│ Unmap buffers
+      │                                   │
+      └──► close(fd) ───────────────────►│ Close device
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                  6. CONFIGURATION MANAGER FLOW                               │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+ConfigManager config("camera_config.json")
+   │
+   ├──► load(filename)
+   │      │
+   │      ├──► Open JSON file
+   │      │
+   │      ├─ File exists? ─┐
+   │      │                │
+   │      │ NO             │ YES
+   │      ▼                ▼
+   │   createDefaultConfig()  Parse JSON
+   │   Create JSON with:      (nlohmann::json)
+   │   • camera settings         │
+   │   • encoder settings        │
+   │   • rtsp settings           │
+   │   • network settings        │
+   │   • system settings         ▼
+   │      │              Store in m_config
+   │      │                     │
+   │      └──► Save to file ────┘
+   │            m_loaded = true
+   │
+   ├──► Access values via:
+   │    │
+   │    ├──► getString("camera.device") ────► Navigate JSON path
+   │    │     Split by '.' → ["camera", "device"]
+   │    │     Navigate: m_config["camera"]["device"]
+   │    │     Return: "/dev/video0"
+   │    │
+   │    ├──► getInt("camera.width") ────────► Return: 640
+   │    ├──► getInt("camera.height") ───────► Return: 480
+   │    └──► getInt("camera.fps") ──────────► Return: 30
+   │
+   └──► Thread-safe access (std::mutex)
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                        7. DATA STRUCTURES USED                               │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+enum PixelFormat {
+   UNKNOWN, YUYV, MJPEG, H264, RGB24, YUV420
+}
+
+struct VideoFormat {
+   PixelFormat format;  // Pixel encoding
+   int width;           // Frame width
+   int height;          // Frame height
+   int fps;             // Frames per second
+   string description;  // Format description
+}
+
+struct Frame {
+   uint8_t* data;       // Pointer to raw frame data (MMAP buffer)
+   size_t size;         // Frame size in bytes
+   uint64_t timestamp;  // Capture timestamp (microseconds)
+   uint32_t sequence;   // Frame number
+   int width, height;   // Dimensions
+   PixelFormat format;  // Encoding format
+}
+
+struct CameraCapability {
+   string driver;       // Driver name (e.g., "uvcvideo")
+   string card;         // Device name
+   string bus_info;     // Bus location
+   uint32_t version;    // Driver version
+   bool can_capture;    // Supports video capture
+   bool can_stream;     // Supports streaming I/O
+}
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                    8. KEY TECHNOLOGIES & WHY USED                            │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+┌──────────────────┬──────────────────────────────────────────────────────┐
+│  TECHNOLOGY      │  PURPOSE & REASON                                    │
+├──────────────────┼──────────────────────────────────────────────────────┤
+│ V4L2 (Video4     │ • Linux standard for camera access                   │
+│ Linux 2)         │ • Direct kernel-level video capture                  │
+│                  │ • Low-latency, high-performance                      │
+│                  │ • Hardware-independent API                           │
+├──────────────────┼──────────────────────────────────────────────────────┤
+│ MMAP             │ • Zero-copy frame transfer                           │
+│ (Memory Mapping) │ • Shared memory between kernel & user space          │
+│                  │ • Much faster than read()/write()                    │
+│                  │ • Reduces CPU usage                                  │
+├──────────────────┼──────────────────────────────────────────────────────┤
+│ nlohmann/json    │ • Modern C++ JSON library (header-only)              │
+│                  │ • Easy parsing: file >> json                         │
+│                  │ • Intuitive access: json["camera"]["fps"]            │
+│                  │ • Type-safe with good error handling                 │
+├──────────────────┼──────────────────────────────────────────────────────┤
+│ CMake            │ • Cross-platform build system                        │
+│                  │ • Manages multiple libraries/modules                 │
+│                  │ • Handles dependencies automatically                 │
+│                  │ • Generates Makefiles/IDE projects                   │
+├──────────────────┼──────────────────────────────────────────────────────┤
+│ Static Libraries │ • rcf-camera and rcf-libconfig are .a files          │
+│                  │ • Linked at compile time                             │
+│                  │ • Single executable (no runtime dependencies)        │
+│                  │ • Better for embedded systems                        │
+├──────────────────┼──────────────────────────────────────────────────────┤
+│ C++17            │ • Modern C++ features                                │
+│                  │ • Better memory safety                               │
+│                  │ • Structured bindings, std::optional, etc.           │
+├──────────────────┼──────────────────────────────────────────────────────┤
+│ select()         │ • I/O multiplexing for frame waiting                 │
+│ syscall          │ • Timeout support (avoid infinite blocking)          │
+│                  │ • Efficient waiting without busy-polling             │
+├──────────────────┼──────────────────────────────────────────────────────┤
+│ ioctl()          │ • System call for device control                     │
+│ syscall          │ • V4L2 uses ioctl for all camera operations          │
+│                  │ • Standardized Linux device interface                │
+└──────────────────┴──────────────────────────────────────────────────────┘
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                         9. COMPLETE SEQUENCE                                 │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+User runs: ./test_camera
+      │
+      ▼
+1. Configuration Phase
+   └─► Load camera_config.json
+       Get parameters (device, resolution, fps)
+
+2. Initialization Phase
+   ├─► Open /dev/video0 (V4L2 device)
+   ├─► Query capabilities
+   ├─► Negotiate format (640x480, YUYV, 30fps)
+   └─► Allocate 4 MMAP buffers in kernel
+
+3. Start Streaming
+   ├─► Queue all 4 buffers to driver
+   └─► Enable streaming (VIDIOC_STREAMON)
+
+4. Capture Loop (continuous)
+   ┌─────────────────────────────────┐
+   │ ┌────────────────────────────┐  │
+   │ │ Wait for frame (select)    │  │
+   │ │         ▼                  │  │
+   │ │ Dequeue buffer (DQBUF)     │  │
+   │ │         ▼                  │  │
+   │ │ Process frame data         │  │
+   │ │   • Calculate FPS          │  │
+   │ │   • Save to file           │  │
+   │ │   • Print stats            │  │
+   │ │         ▼                  │  │
+   │ │ Requeue buffer (QBUF)      │  │
+   │ │         ▼                  │  │
+   │ └────────────────────────────┘  │
+   │            │                    │
+   │            └──► Repeat          │
+   └─────────────────────────────────┘
+               │
+               │ Ctrl+C pressed
+               ▼
+5. Shutdown Phase
+   ├─► Stop streaming (STREAMOFF)
+   ├─► Unmap buffers (munmap)
+   ├─► Close device (close fd)
+   └─► Print statistics
+
+6. Exit
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│               10. H.264 ENCODER FLOW (rcf-media-server)                      │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+H264Encoder::init(EncoderConfig)
+   │
+   ├──► Try V4L2 M2M Hardware Encoder (Raspberry Pi)
+   │      │
+   │      ├──► Scan /dev/video11, /dev/video10, /dev/video9 ...
+   │      │     ioctl(VIDIOC_QUERYCAP) on each
+   │      │     Look for V4L2_CAP_VIDEO_M2M_MPLANE flag
+   │      │
+   │      ├── Found? ──YES──► Setup M2M encoder:
+   │      │                    • VIDIOC_S_FMT (OUTPUT): YUYV input
+   │      │                    • VIDIOC_S_FMT (CAPTURE): H264 output
+   │      │                    • V4L2_CID_MPEG_VIDEO_BITRATE
+   │      │                    • V4L2_CID_MPEG_VIDEO_H264_I_PERIOD (GOP)
+   │      │                    • V4L2_CID_MPEG_VIDEO_H264_PROFILE
+   │      │                    • VIDIOC_REQBUFS (4 each side)
+   │      │                    • mmap() all buffers
+   │      │                    • VIDIOC_STREAMON both queues
+   │      │                    m_use_hardware = true
+   │      │
+   │      └── Not Found? ──► Try x264 software encoder
+   │
+   └──► x264 Software Encoder (#ifdef HAS_X264)
+          │
+          ├──► x264_param_default_preset("ultrafast", "zerolatency")
+          ├──► Set baseline profile, ABR rate control
+          ├──► x264_encoder_open(params)
+          ├──► x264_picture_alloc(INPUT_CSP_I420, width, height)
+          └──► m_use_hardware = false
+
+H264Encoder::encode(Frame& in_frame, EncodedFrame& out)
+   │
+   ├── Hardware? ──YES──► encodeHardware():
+   │                       • yuyvToYuv420p(frame.data → m_yuv_buffer)
+   │                       • Copy to OUTPUT mmap buffer
+   │                       • VIDIOC_QBUF (OUTPUT queue)
+   │                       • VIDIOC_DQBUF (CAPTURE queue) → encoded H264
+   │                       • NALParser::parse() → find SPS/PPS/IDR
+   │                       • Cache SPS/PPS on first keyframe
+   │
+   └── Software? ──YES──► encodeSoftware():
+                           • yuyvToYuv420p(frame.data → m_yuv_buffer)
+                           • Fill x264_picture planes (Y, U, V)
+                           • x264_encoder_encode() → NAL array
+                           • Serialize to Annex B (00 00 00 01 + data)
+                           • NALParser::parse() → extract SPS/PPS/IDR
+                           • Cache SPS/PPS
+
+NAL Unit Structure (Annex B):
+   ┌──────────────────────────────────────────────────────────┐
+   │ 00 00 00 01 │ NAL Header │ NAL payload...               │
+   │ Start code  │ (1 byte)   │                              │
+   └──────────────────────────────────────────────────────────┘
+
+   NAL types:
+   • Type 7 = SPS (Sequence Parameter Set)  → stream init info
+   • Type 8 = PPS (Picture Parameter Set)   → encoding params
+   • Type 5 = IDR (Keyframe / I-frame)      → full reference frame
+   • Type 1 = Non-IDR (P-frame / B-frame)   → delta from reference
+
+YUYV → YUV420P Conversion:
+   YUYV (4:2:2 packed, 2 bytes/pixel):
+   [Y0][U0][Y1][V0] [Y2][U1][Y3][V1] ...
+
+   YUV420P (4:2:0 planar, 1.5 bytes/pixel):
+   Y plane:  Y0 Y1 Y2 Y3 ... (all luma)
+   U plane:  U0 U1 ... (1 chroma sample per 2x2 block)
+   V plane:  V0 V1 ... (1 chroma sample per 2x2 block)
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│              11. HTTP SERVER FLOW (rcf-network-server)                        │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+HttpServer::start(port=8554)
+   │
+   ├──► socket(AF_INET, SOCK_STREAM, 0)       Create TCP socket
+   ├──► setsockopt(SO_REUSEADDR)              Allow port reuse
+   ├──► bind(0.0.0.0:8554)                   Bind to all interfaces
+   ├──► listen(10)                            Accept queue depth
+   │
+   └──► Listener thread (detached):
+        while(running) {
+           client_fd = accept()              Block until connection
+           std::thread(handleClient).detach() One thread per client
+        }
+
+HttpServer::handleClient(client_fd)
+   │
+   ├──► recv() → read HTTP request line
+   │    Parse: "GET /stream HTTP/1.1"
+   │
+   ├──► Match route: path → RouteHandler map
+   │
+   ├── "/" ──────────────────────────────► Send HTML (200 + text/html)
+   │                                        Embedded WEB_UI_HTML string
+   │
+   ├── "/api/status" ────────────────────► Send JSON (200 + application/json)
+   │                                        {"width":640,"height":480,...}
+   │
+   └── "/stream" ────────────────────────► MJPEGStreamer::streamToClient()
+                                           (long-lived connection, see below)
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│              12. MJPEG STREAMING FLOW (rcf-network-server)                    │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+YUYV Frame (from camera)
+   │
+   ▼
+MJPEGStreamer::pushFrame(Frame& frame)
+   │
+   ├──► yuyvToRgb(frame.data, width, height)
+   │      │
+   │      └──► For each pixel pair (Y0,U,Y1,V):
+   │           R = Y + 1.402*(V-128)
+   │           G = Y - 0.344*(U-128) - 0.714*(V-128)
+   │           B = Y + 1.772*(U-128)
+   │           (clamp to 0-255)
+   │           Output: RGB24 buffer (3 bytes/pixel)
+   │
+   ├──► rgbToJpeg(rgb_buffer, width, height, quality=75)
+   │      │
+   │      ├──► jpeg_create_compress(&cinfo)
+   │      ├──► jpeg_mem_dest(&cinfo, &jpeg_buf, &jpeg_size)
+   │      │    (writes JPEG to heap, no file needed)
+   │      ├──► cinfo.input_components = 3
+   │      │    cinfo.in_color_space = JCS_RGB
+   │      ├──► jpeg_set_defaults(); jpeg_set_quality(75)
+   │      ├──► jpeg_start_compress()
+   │      ├──► jpeg_write_scanlines() (row by row)
+   │      └──► jpeg_finish_compress()
+   │           Returns: vector<uint8_t> JPEG data
+   │
+   └──► Store in m_latest_jpeg (mutex protected)
+        m_frame_ready.notify_all()
+
+MJPEGStreamer::streamToClient(client_fd)
+   │
+   ├──► Send HTTP headers:
+   │    HTTP/1.1 200 OK
+   │    Content-Type: multipart/x-mixed-replace; boundary=frame
+   │    Cache-Control: no-cache
+   │    Connection: keep-alive
+   │
+   └──► Loop (until client disconnects):
+        │
+        ├──► Wait for m_frame_ready (condition_variable, 100ms timeout)
+        │
+        ├──► Get latest JPEG (mutex lock)
+        │
+        └──► Send multipart chunk:
+             --frame\r\n
+             Content-Type: image/jpeg\r\n
+             Content-Length: <size>\r\n
+             \r\n
+             <JPEG binary data>
+             \r\n
+             (MSG_NOSIGNAL: avoids SIGPIPE on client disconnect)
+
+Browser renders stream:
+   <img src="/stream">  ← Browser keeps connection open, displays each JPEG
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│               13. MEDIASERVER.APP COMPLETE FLOW                               │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+User runs: ./mediaserver.app
+      │
+      ▼
+1. Configuration Phase
+   └─► ConfigManager::load("camera_config.json")
+       Extract: device, width, height, fps, port(8554)
+
+2. Camera Initialization
+   └─► V4L2Capture::init("/dev/video0", 640, 480, 30, YUYV)
+       [See Section 4 for V4L2 init detail]
+
+3. HTTP Server Setup
+   ├─► HttpServer::addRoute("/", htmlHandler)
+   ├─► HttpServer::addRoute("/stream", streamHandler)
+   ├─► HttpServer::addRoute("/api/status", statusHandler)
+   └─► HttpServer::start(8554)
+       └─► Starts listener thread on port 8554
+
+4. MJPEG Streamer Init
+   └─► MJPEGStreamer::init()
+       (thread-safe JPEG buffer initialized)
+
+5. Camera Streaming Start
+   └─► V4L2Capture::startCapture()
+
+6. Main Capture-Encode-Stream Loop
+   ┌────────────────────────────────────────────────────────────┐
+   │  while(running) {                                          │
+   │                                                            │
+   │    ┌──────────────────────────────────────────────────┐   │
+   │    │  camera.getFrame(frame, 1000ms)                  │   │
+   │    │  YUYV raw frame from camera via MMAP             │   │
+   │    └──────────────────┬───────────────────────────────┘   │
+   │                       │                                    │
+   │    ┌──────────────────▼───────────────────────────────┐   │
+   │    │  streamer.pushFrame(frame)                       │   │
+   │    │  YUYV → RGB → JPEG → m_latest_jpeg              │   │
+   │    └──────────────────┬───────────────────────────────┘   │
+   │                       │                                    │
+   │    ┌──────────────────▼───────────────────────────────┐   │
+   │    │  camera.releaseFrame(frame)                      │   │
+   │    │  VIDIOC_QBUF: buffer back to kernel              │   │
+   │    └──────────────────────────────────────────────────┘   │
+   │                                                            │
+   │    Every 100 frames: print FPS statistics                  │
+   └────────────────────────────────────────────────────────────┘
+         │
+         │ Meanwhile, HTTP server threads handle browser clients:
+         │  Browser → GET /       → HTML page + embedded JS
+         │  Browser → GET /stream → MJPEG multipart JPEG frames
+         │  Browser → GET /api/status → JSON {fps, res, encoder}
+
+7. Shutdown (Ctrl+C)
+   ├─► camera.stopCapture()   (VIDIOC_STREAMOFF + munmap + close)
+   ├─► http_server.stop()     (close listener socket)
+   └─► Print final statistics
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│              14. END-TO-END DATA FLOW SUMMARY                                 │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+Physical Camera Sensor
+      │  Raw sensor data (hardware)
+      ▼
+UVC Camera Driver (uvcvideo kernel module)
+      │  YUYV frames in kernel MMAP buffers
+      ▼
+V4L2Capture::getFrame()  [rcf-camera-lib]
+      │  Frame{data*, size, timestamp, sequence, 640x480, YUYV}
+      ▼
+MJPEGStreamer::pushFrame()  [rcf-network-server]
+      │  YUYV → RGB24 (YUV color matrix conversion)
+      │  RGB24 → JPEG (libjpeg-turbo, quality=75, in-memory)
+      │  Stored in m_latest_jpeg (notifies waiting threads)
+      ▼
+HttpServer client thread: GET /stream  [rcf-network-server]
+      │  Wakes on frame_ready signal
+      │  Wraps JPEG in multipart/x-mixed-replace HTTP chunk
+      │  Sends over TCP socket (MSG_NOSIGNAL)
+      ▼
+Browser (Firefox / Chrome)
+      │  Decodes JPEG natively
+      │  Renders in <img> tag at native resolution
+      │  AJAX polls /api/status every 2s for stats overlay
+      ▼
+User sees: Live 640x480 camera feed in browser at ~30 FPS
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│              15. UPDATED TECHNOLOGY TABLE                                     │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+┌──────────────────┬──────────────────────────────────────────────────────┐
+│  TECHNOLOGY      │  PURPOSE & REASON                                    │
+├──────────────────┼──────────────────────────────────────────────────────┤
+│ V4L2 M2M         │ • Hardware H.264 encoder on Raspberry Pi             │
+│                  │ • /dev/video11 – zero CPU encoding                   │
+│                  │ • MPLANE format for multi-buffer DMA                 │
+├──────────────────┼──────────────────────────────────────────────────────┤
+│ libx264          │ • Software H.264 fallback for laptops/dev machines   │
+│                  │ • ultrafast/zerolatency preset for real-time         │
+│                  │ • Baseline profile for broad player support          │
+├──────────────────┼──────────────────────────────────────────────────────┤
+│ libjpeg-turbo    │ • SIMD-optimized JPEG compression                    │
+│ (libjpeg)        │ • jpeg_mem_dest: in-memory output (no temp files)    │
+│                  │ • Quality 75: good visual / small size balance       │
+├──────────────────┼──────────────────────────────────────────────────────┤
+│ MJPEG over HTTP  │ • Browser-native: works with plain <img src="...">  │
+│ (multipart)      │ • No JavaScript media API needed                     │
+│                  │ • Compatible with all modern browsers                │
+│                  │ • Low latency: each JPEG pushed as soon as ready     │
+├──────────────────┼──────────────────────────────────────────────────────┤
+│ POSIX HTTP       │ • socket/bind/listen/accept (no external library)    │
+│ Server           │ • One detached thread per client connection          │
+│                  │ • SO_REUSEADDR: fast restart after crash             │
+│                  │ • MSG_NOSIGNAL: no SIGPIPE on client disconnect      │
+├──────────────────┼──────────────────────────────────────────────────────┤
+│ Embedded HTML    │ • Web UI stored as C++ raw string literal            │
+│ Web UI           │ • Zero external files – single binary deployment     │
+│                  │ • Dark theme, live stream, AJAX status overlay       │
+├──────────────────┼──────────────────────────────────────────────────────┤
+│ Ring Buffer      │ • Thread-safe template (header-only)                 │
+│ (rcf-media)      │ • Drop-oldest policy: never block the camera loop    │
+│                  │ • Used for encoded frame distribution                │
+└──────────────────┴──────────────────────────────────────────────────────┘
+
